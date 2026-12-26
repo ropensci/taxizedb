@@ -374,7 +374,6 @@ db_download_wfo <- function(verbose = TRUE, overwrite = FALSE) {
 #' @export
 #' @rdname db_download
 db_download_col <- function(verbose = TRUE, overwrite = FALSE) {
-  db_url <- 'https://api.checklistbank.org/dataset/294826/export.zip?extended=true&format=DwCA'
   db_path <- file.path(tdb_cache$cache_path_get(), 'col.sqlite')
   db_path_file <- file.path(tdb_cache$cache_path_get(), 'col.zip')
   db_path_dir <- file.path(tdb_cache$cache_path_get(), 'col')
@@ -389,6 +388,7 @@ db_download_col <- function(verbose = TRUE, overwrite = FALSE) {
 
   tdb_cache$mkdir()
   mssg(verbose, 'downloading...')
+  db_url <- col_download_url()
   curl::curl_download(db_url, db_path_file, quiet = TRUE)
 
   mssg(verbose, 'unzipping...')
@@ -398,51 +398,7 @@ db_download_col <- function(verbose = TRUE, overwrite = FALSE) {
 
   mssg(verbose, 'building SQLite database...')
   db <- RSQLite::dbConnect(RSQLite::SQLite(), dbname = db_path)
-
-  out <- readr::read_tsv_chunked(
-    paste0(db_path_dir, "/Distribution.tsv"),
-    callback = function(chunk, dummy) {
-      names(chunk) <- gsub("^.*:", "", names(chunk))
-      DBI::dbWriteTable(db, "distribution", chunk, append = T)
-    },
-    chunk_size = 10000,
-    col_types = "cccccc"
-  )
-
-  out <- readr::read_tsv_chunked(
-    paste0(db_path_dir, "/SpeciesProfile.tsv"),
-    callback = function(chunk, dummy) {
-      names(chunk) <- gsub("^.*:", "", names(chunk))
-      DBI::dbWriteTable(db, "speciesprofile", chunk, append = T)
-    },
-    chunk_size = 10000,
-    col_types = "ccccc"
-  )
-
-  out <- readr::read_tsv_chunked(
-    paste0(db_path_dir, "/VernacularName.tsv"),
-    callback = function(chunk, dummy) {
-      names(chunk) <- gsub("^.*:", "", names(chunk))
-      DBI::dbWriteTable(db, "vernacular", chunk, append = T)
-    },
-    chunk_size = 10000,
-    col_types = "ccc"
-  )
-
-  out <- readr::read_tsv_chunked(
-    paste0(db_path_dir, "/Taxon.tsv"),
-    callback = function(chunk, dummy) {
-      names(chunk) <- gsub("^.*:", "", names(chunk))
-      DBI::dbWriteTable(db, "taxa", chunk, append = T)
-    },
-    chunk_size = 10000,
-    col_types = "cccccicccclccccllccccc"
-  )
-
-  # create indices
-  RSQLite::dbExecute(db, 'CREATE UNIQUE INDEX id on taxa (taxonID)')
-  RSQLite::dbExecute(db, 'CREATE INDEX sciname on taxa (scientificName)')
-  RSQLite::dbExecute(db, 'CREATE INDEX parname on taxa (parentNameUsageID)')
+  load_col_tables(db, db_path_dir)
 
   # disconnect
   RSQLite::dbDisconnect(db)
@@ -453,6 +409,75 @@ db_download_col <- function(verbose = TRUE, overwrite = FALSE) {
 
   mssg(verbose, 'all done...')
   return(db_path)
+}
+
+col_download_url <- function(
+  url_exists = function(url) {
+    res <- curl::curl_fetch_memory(url, handle = curl::new_handle(nobody = TRUE))
+    res$status_code == 200L
+  },
+  fetch_releases = function() {
+    url <- paste0(
+      "https://api.checklistbank.org/dataset",
+      "?releasedFrom=3&origin=RELEASE&sortBy=KEY&reverse=true&limit=20"
+    )
+    res <- curl::curl_fetch_memory(url)
+    if (res$status_code != 200L) {
+      stop(
+        "Failed to query ChecklistBank CoL releases (HTTP ",
+        res$status_code, ")"
+      )
+    }
+    rawToChar(res$content)
+  }
+) {
+  base_fmt <- "https://api.checklistbank.org/dataset/%s/export.zip?extended=true&format=DwCA"
+  latest_url <- sprintf(base_fmt, "3LR")
+  if (url_exists(latest_url)) {
+    return(latest_url)
+  }
+  # ChecklistBank does not always pre-build extended DwCA exports for the
+  # newest monthly release immediately; fall back to the newest release that has one.
+  json <- fetch_releases()
+  matches <- regmatches(
+    json,
+    gregexpr('"key"\\s*:\\s*[0-9]+', json, perl = TRUE)
+  )[[1]]
+  keys <- sub('^"key"\\s*:\\s*([0-9]+)$', "\\1", matches)
+  for (key in keys) {
+    candidate <- sprintf(base_fmt, key)
+    if (url_exists(candidate)) {
+      return(candidate)
+    }
+  }
+  stop("No CoL DwCA export found on ChecklistBank")
+}
+
+load_col_tables <- function(db, db_path_dir) {
+  col_tables <- list(
+    distribution = "Distribution.tsv",
+    speciesprofile = "SpeciesProfile.tsv",
+    vernacular = "VernacularName.tsv",
+    taxa = "Taxon.tsv"
+  )
+  char_cols <- readr::cols(.default = readr::col_character())
+  for (tbl_name in names(col_tables)) {
+    readr::read_tsv_chunked(
+      file.path(db_path_dir, col_tables[[tbl_name]]),
+      callback = function(chunk, dummy) {
+        names(chunk) <- gsub("^.*:", "", names(chunk))
+        DBI::dbWriteTable(db, tbl_name, chunk, append = TRUE)
+      },
+      chunk_size = 10000,
+      col_types = char_cols,
+      quote = ""
+    )
+  }
+
+  # create indices
+  RSQLite::dbExecute(db, 'CREATE UNIQUE INDEX id on taxa (taxonID)')
+  RSQLite::dbExecute(db, 'CREATE INDEX sciname on taxa (scientificName)')
+  RSQLite::dbExecute(db, 'CREATE INDEX parname on taxa (parentNameUsageID)')
 }
 
 #' @export
